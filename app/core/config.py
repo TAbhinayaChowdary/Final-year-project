@@ -1,34 +1,51 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
+import os
+from pydantic_settings import BaseSettings
 from pydantic import Field
+
 from dotenv import load_dotenv
 
-# Load environment variables from .env file for local development
-load_dotenv() 
+# Load environment variables from .env file
+load_dotenv()
 
 class Settings(BaseSettings):
     """
-    Application settings loaded from environment variables (.env file).
+    Central configuration manager for the Job Tracker + AI Interview Assistant.
+    Supports environment-based default loading and strict validation.
     """
-    model_config = SettingsConfigDict(env_file='.env', extra='ignore')
 
-    # Database Settings (PostgreSQL)
-    DB_HOST: str = Field(default="localhost")
-    DB_PORT: int = Field(default=5432)
-    DB_NAME: str = Field(default="job_tracker_db")
-    DB_USER: str = Field(default="job_user")
-    DB_PASSWORD: str = Field(default="secret_db_password")
+    # ====== Application ======
+    APP_NAME: str = Field(default="Smart Job Application Tracker", description="App display name")
+    APP_ENV: str = Field(default="development", description="App environment: development/production")
+    APP_DEBUG: bool = Field(default=True, description="Enable debug mode in development")
 
-    # Google OAuth Settings
-    GOOGLE_CLIENT_ID: str = Field(default="dummy_client_id")
-    GOOGLE_CLIENT_SECRET: str = Field(default="dummy_client_secret")
-    GOOGLE_REDIRECT_URI: str = Field(default="http://127.0.0.1:8000/auth/google/callback")
-    
-    # Security Settings
-    SECRET_KEY: str = Field(default="long_secret_key_default")
+    # ====== Database Configuration ======
+    DATABASE_URL: str = Field(default="postgresql://postgres:password@localhost:5432/jobtracker", description="PostgreSQL database URI")
 
-    # OpenAI Settings
-    OPENAI_API_KEY: str = Field(default="sk-dummy-key")
-    OPENAI_MODEL: str = Field(default="gpt-4o-mini")
+    # ====== Google OAuth 2.0 ======
+    GOOGLE_CLIENT_ID: str = Field(..., description="Google OAuth Client ID")
+    GOOGLE_CLIENT_SECRET: str = Field(..., description="Google OAuth Client Secret")
+    GOOGLE_REDIRECT_URI: str = Field(default="http://localhost:8000/auth/callback", description="Redirect URI after OAuth login")
+
+    # ====== Gmail & Calendar ======
+    GOOGLE_API_SCOPES: str = Field(
+        default="https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/gmail.readonly",
+        description="Google API Scopes for permissions"
+    )
+
+    # ====== OpenAI API ======
+    OPENAI_API_KEY: str = Field(..., description="OpenAI key for AI interview assistant")
+
+    # ====== Security ======
+    SECRET_KEY: str = Field(default="CHANGE_THIS_SECRET_KEY", description="Used for JWT or session encryption")
+
+    # ====== Frontend ======
+    FRONTEND_URL: str = Field(default="http://localhost:8501", description="Default URL for Streamlit client")
+
+    class Config:
+        env_file = ".env"
+        env_file_encoding = "utf-8"
+        case_sensitive = True
 
 
+# Load global settings instance
 settings = Settings()

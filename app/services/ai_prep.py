@@ -1,83 +1,215 @@
-from fastapi import APIRouter, HTTPException, status
-from app.models.schemas import AIPrepRequest, PrepTipsResponse
-from app.core.config import settings
-from app.core.database import mock_get_user_resume, MOCK_DB_STORE 
-import json
-import random
+import os
+import io
+import docx2txt
+import PyPDF2
+import re
+from typing import List, Dict
+from dotenv import load_dotenv
+import httpx
+import nltk
+from nltk.corpus import stopwords
+from nltk.tokenize import word_tokenize
+from openai import OpenAI
 
-# --- MOCK OPENAI CLIENT ---
-class MockOpenAIClient:
-    """
-    Simulates the OpenAI API call, returning structured JSON response based on JD analysis.
-    In a real app, this would instantiate the official OpenAI client.
-    """
-    
-    def analyze_documents(self, jd_text: str, resume_text: str) -> dict:
-        """Mocks the LLM call that performs the Semantic Cross-Document Analysis."""
-        
-        # Determine the simulated score based on the JD content for demonstration
-        if "Senior Backend Engineer" in jd_text:
-            # Low match simulation (high requirements, assumed mid-level resume)
-            confidence = round(random.uniform(0.40, 0.55), 2) 
-            feedback = "The JD requires 5+ years experience and deep AWS expertise, which is lightly documented in your 3-year resume. Focus heavily on quantifying project results and proving cloud proficiency."
-        elif "Junior Data Scientist" in jd_text:
-            # High match simulation
-            confidence = round(random.uniform(0.80, 0.95), 2)
-            feedback = "Your profile is highly compatible with this role's statistical modeling focus. Ensure you have clear STAR examples for data cleaning and visualization challenges."
+load_dotenv()
+
+# NOTE: avoid setting HTTP_PROXY/HTTPS_PROXY at module import time.
+# The OpenAI client may read these and pass a `proxies` kwarg down to
+# httpx.Client which can raise TypeError depending on installed httpx.
+# If you need to use a proxy, configure it in a startup step or via
+# an httpx.Client passed explicitly to the OpenAI client.
+
+# Initialize OpenAI Client lazily and supply our own httpx.Client to avoid
+# the OpenAI library constructing an internal httpx client with a
+# `proxies` kwarg that may be unsupported by the installed httpx.
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+_client: OpenAI | None = None
+
+def _get_openai_client() -> OpenAI:
+    global _client
+    if _client is None:
+        # create a direct httpx client and pass it to OpenAI so the SDK
+        # doesn't create its own DefaultHttpxClient (which may forward
+        # a `proxies` kwarg to httpx.Client and raise TypeError).
+        # If the environment defines proxy settings, forward them explicitly
+        # to httpx.Client. This is safer than setting proxies at import time
+        # because it avoids the SDK creating its own httpx client with
+        # incompatible kwargs.
+        proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or os.environ.get("https_proxy") or os.environ.get("http_proxy")
+        if proxy_url:
+            # httpx accepts a single URL string for the `proxies` parameter.
+            http_client = httpx.Client(proxies=proxy_url)
         else:
-            confidence = round(random.uniform(0.60, 0.75), 2)
-            feedback = "Good compatibility. Focus on demonstrating transferable skills in Git workflows and problem-solving scenarios during the interview."
+            http_client = httpx.Client()
+
+        _client = OpenAI(api_key=OPENAI_API_KEY, http_client=http_client)
+    return _client
+
+# Note: downloading NLTK data at import time can fail in restricted/networked
+# environments. We'll attempt to use corpora if available, otherwise fall back
+# to a small built-in stopword set during handler initialization.
+
+
+class AIPrepHandler:
+    """
+    A unified AI handler for resume-job analysis, skill gap evaluation,
+    interview question generation, and answer suggestions.
+    """
+
+    def __init__(self):
+        # Try to load NLTK stopwords; if not available (no network or data),
+        # fall back to a small built-in set so the service still works.
+        try:
+            self.stop_words = set(stopwords.words("english"))
+        except Exception:
+            # Minimal fallback stopwords
+            self.stop_words = {
+                "the",
+                "and",
+                "to",
+                "of",
+                "a",
+                "in",
+                "for",
+                "is",
+                "on",
+                "with",
+                "that",
+                "by",
+                "as",
+                "an",
+                "be",
+                "are",
+                "was",
+                "or",
+                "it",
+                "from",
+            }
+
+    # -------------------------
+    # Resume Text Extraction
+    # -------------------------
+    def extract_text(self, resume_bytes: bytes, filename: str) -> str:
+        """
+        Extracts textual content from a PDF or DOCX resume.
+        """
+        text = ""
+        ext = filename.split(".")[-1].lower()
+
+        try:
+            if ext == "pdf":
+                reader = PyPDF2.PdfReader(io.BytesIO(resume_bytes))
+                for page in reader.pages:
+                    text += page.extract_text() or ""
+            elif ext == "docx":
+                text = docx2txt.process(io.BytesIO(resume_bytes))
+            else:
+                raise ValueError("Unsupported file format. Only PDF and DOCX allowed.")
+        except Exception as e:
+            raise Exception(f"Failed to extract resume text: {str(e)}")
+
+        return text.strip()
+
+    # ------------------------
+    # Resume vs Job Matching
+    # ------------------------
+    def analyze_resume(self, resume_text: str, job_description: str) -> Dict:
+        """
+        Compares resume content with job description and returns a structured analysis.
+        """
+        resume_keywords = self.extract_keywords(resume_text)
+        job_keywords = self.extract_keywords(job_description)
+
+        missing_keywords = [kw for kw in job_keywords if kw not in resume_keywords]
+        match_score = round(
+            100 * (1 - len(missing_keywords) / (len(job_keywords) + 1)), 2
+        )
+
+        # AI-based summary with OpenAI
+        prompt = (
+            f"Analyze the following resume against the job description.\n\n"
+            f"Resume:\n{resume_text[:3000]}\n\nJob Description:\n{job_description[:3000]}\n\n"
+            f"Provide suggestions for improvement and missing skill areas."
+        )
+
+        ai_response = self._chat_completion(prompt)
 
         return {
-            "key_topics_to_revise": [
-                "Reviewing the difference between synchronous and asynchronous architectures.",
-                "Deep dive into multi-threading and concurrency concepts in Python.",
-                "Practice explaining the CI/CD pipeline used in Project X (from your resume)."
-            ],
-            "likely_behavioral_questions": [
-                "Tell me about a time you handled a critical deployment failure.",
-                "Describe a complex system bug you solved, and how you tracked it.",
-                "How do you handle disagreements with a senior developer on a technical design choice?"
-            ],
-            "likely_technical_questions": [
-                "Explain the CAP theorem and its relevance to database design.",
-                "Walk me through the design of a resilient microservice.",
-                "What are the benefits of using FastAPI over Flask in a large-scale project?"
-            ],
-            "match_confidence": confidence,
-            "match_feedback": feedback
+            "match_score": match_score,
+            "missing_keywords": missing_keywords,
+            "improvement_areas": self.extract_improvement_points(ai_response),
+            "ai_summary": ai_response,
         }
 
-mock_ai_client = MockOpenAIClient()
+    # ----------------------------
+    # Keyword Extraction Utility
+    # ----------------------------
+    def extract_keywords(self, text: str) -> List[str]:
+        """
+        Extracts significant keywords (skills/technologies) from given text.
+        """
+        text = re.sub(r"[^a-zA-Z\s]", "", text.lower())
+        tokens = word_tokenize(text)
+        filtered = [w for w in tokens if w not in self.stop_words and len(w) > 2]
+        freq_dist = nltk.FreqDist(filtered)
+        top_keywords = [word for word, freq in freq_dist.most_common(40)]
+        return top_keywords
 
-# --- API ENDPOINTS ---
+    # -------------------------
+    # AI Interview Preparation
+    # -------------------------
+    def generate_interview_questions(self, role: str) -> List[str]:
+        """
+        Generates role-focused interview questions using OpenAI GPT.
+        """
+        prompt = (
+            f"Generate 10 professional interview questions for the role '{role}'. "
+            f"Include both technical and behavioral questions."
+        )
+        response = self._chat_completion(prompt)
+        questions = re.split(r"\n\d+\.\s*", response)
+        clean_questions = [q.strip() for q in questions if q.strip()]
+        return clean_questions[:10]
 
-router = APIRouter()
+    def generate_answer(self, question: str) -> str:
+        """
+        Provides recommended answer guidance for a given question.
+        """
+        prompt = (
+            f"Provide a concise, structured answer or approach for the interview question:\n'{question}'. "
+            f"Ensure the tone is professional and logically sound."
+        )
+        response = self._chat_completion(prompt)
+        return response.strip()
 
-@router.post("/prep", response_model=PrepTipsResponse)
-async def generate_prep_tips(request: AIPrepRequest):
-    """
-    Triggers the OpenAI analysis using the JD text associated with the app_id 
-    and the user's stored resume text.
-    """
-    # 1. Retrieve Stored Resume Text
-    resume_text = mock_get_user_resume(request.user_id)
-    if not resume_text:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User resume not found. Please upload it via the dashboard.")
+    # ------------------------
+    # Helper Method - OpenAI
+    # ------------------------
+    def _chat_completion(self, prompt: str) -> str:
+        """
+        Wrapper function for OpenAI ChatCompletion API call.
+        """
+        try:
+            completion = _get_openai_client().chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": "You are an expert career and interview coach."},
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.6,
+                max_tokens=600
+            )
+            return completion.choices[0].message.content
+        except Exception as e:
+            raise Exception(f"OpenAI ChatCompletion error: {str(e)}")
 
-    # 2. Retrieve Stored JD Text
-    app_data = MOCK_DB_STORE['applications'].get(request.app_id)
-    if not app_data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Application data not found for ID: {request.app_id}.")
-    
-    jd_text = app_data['jd_text']
-    
-    # 3. Call the Mocked AI Client
-    try:
-        raw_tips = mock_ai_client.analyze_documents(jd_text, resume_text)
-    except Exception as e:
-        # In a real app, this would catch OpenAI client errors (API key invalid, rate limit)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"AI Service Error during analysis: {e}")
-
-    # 4. Return structured Pydantic response
-    return PrepTipsResponse(**raw_tips)
+    # -------------------------
+    # Extract AI Improvement Tips
+    # -------------------------
+    def extract_improvement_points(self, ai_text: str) -> List[str]:
+        """
+        Parses OpenAI response text to extract bullet-point-like recommendations.
+        """
+        points = re.findall(r"[-•]\s*(.+)", ai_text)
+        clean_points = [p.strip() for p in points if p.strip()]
+        return clean_points or ["Enhance technical depth", "Add measurable accomplishments"]

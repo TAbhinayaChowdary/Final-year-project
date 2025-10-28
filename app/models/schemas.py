@@ -1,47 +1,151 @@
-from pydantic import BaseModel, Field
-from typing import List
 from datetime import datetime
+from typing import List, Optional
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import Column, String, Integer, Text, DateTime, JSON, ForeignKey
+from sqlalchemy.orm import relationship
+from app.core.database import Base
 
-# --- Authentication and User Data ---
+# ==========================================================
+# SQLAlchemy ORM MODELS
+# ==========================================================
 
-class User(BaseModel):
-    """Model for authenticated user data."""
-    id: str = Field(..., description="Unique ID for the user (Google ID).")
-    email: str
-    name: str
+class User(Base):
+    """
+    ORM model for registered users authenticated via Google.
+    """
+    __tablename__ = "users"
 
-class ResumeUpload(BaseModel):
-    """Model for accepting resume data."""
-    user_id: str
-    resume_text: str
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String(255), unique=True, index=True, nullable=False)
+    name = Column(String(255))
+    picture = Column(String(500))
+    created_at = Column(DateTime, default=datetime.utcnow)
+    
+    resumes = relationship("Resume", back_populates="owner")
+    analyses = relationship("JobAnalysis", back_populates="user")
 
-# --- Application and Scheduling Data ---
 
-class Application(BaseModel):
-    """Model for a single job application/interview event."""
-    app_id: str
-    user_id: str
-    company: str
+class Resume(Base):
+    """
+    Stores uploaded resumes and metadata for each user.
+    """
+    __tablename__ = "resumes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    filename = Column(String(255))
+    file_path = Column(String(500))
+    uploaded_at = Column(DateTime, default=datetime.utcnow)
+
+    owner = relationship("User", back_populates="resumes")
+
+
+class JobAnalysis(Base):
+    """
+    AI-generated resume-job match analyses.
+    """
+    __tablename__ = "job_analyses"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    job_title = Column(String(255))
+    job_description = Column(Text)
+    match_score = Column(Integer)
+    missing_keywords = Column(JSON)
+    improvement_areas = Column(JSON)
+    ai_summary = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    user = relationship("User", back_populates="analyses")
+
+
+class InterviewQuestion(Base):
+    """
+    Stores AI-generated interview questions per user/role for practice sessions.
+    """
+    __tablename__ = "interview_questions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    role = Column(String(255))
+    question = Column(Text)
+    answer = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+# ==========================================================
+# PYDANTIC SCHEMAS
+# ==========================================================
+
+# ---- User Schemas ----
+class UserBase(BaseModel):
+    email: EmailStr
+    name: Optional[str] = None
+    picture: Optional[str] = None
+
+class UserCreate(UserBase):
+    pass
+
+class UserOut(UserBase):
+    id: int
+    created_at: datetime
+
+    class Config:
+        orm_mode = True
+
+
+# ---- Resume Schemas ----
+class ResumeBase(BaseModel):
+    filename: str
+    file_path: str
+
+class ResumeCreate(ResumeBase):
+    user_id: int
+
+class ResumeOut(ResumeBase):
+    id: int
+    uploaded_at: datetime
+
+    class Config:
+        orm_mode = True
+
+
+# ---- Job Analysis Schemas ----
+class JobAnalysisBase(BaseModel):
+    job_title: str
+    job_description: str
+
+class JobAnalysisCreate(JobAnalysisBase):
+    user_id: int
+    match_score: int
+    missing_keywords: List[str]
+    improvement_areas: List[str]
+    ai_summary: str
+
+class JobAnalysisOut(JobAnalysisBase):
+    id: int
+    match_score: int
+    missing_keywords: List[str]
+    improvement_areas: List[str]
+    ai_summary: str
+    created_at: datetime
+
+    class Config:
+        orm_mode = True
+
+
+# ---- Interview Prep Schemas ----
+class InterviewQuestionBase(BaseModel):
     role: str
-    jd_text: str = Field(..., description="Full text of the Job Description.")
-    date: datetime
-    status: str = Field(default="Upcoming")
+    question: str
+    answer: Optional[str] = None
 
-class ApplicationList(BaseModel):
-    """Model for listing all applications."""
-    applications: List[Application]
+class InterviewQuestionCreate(InterviewQuestionBase):
+    user_id: int
 
-# --- AI Preparation Data ---
+class InterviewQuestionOut(InterviewQuestionBase):
+    id: int
+    created_at: datetime
 
-class PrepTipsResponse(BaseModel):
-    """Model for the structured JSON output from the OpenAI API."""
-    key_topics_to_revise: List[str] = Field(..., description="Topics the user should study before the interview.")
-    likely_behavioral_questions: List[str] = Field(..., description="STAR method questions personalized to the resume.")
-    likely_technical_questions: List[str] = Field(..., description="Technical questions based on the JD and Resume.")
-    match_confidence: float = Field(..., description="Compatibility score between 0.0 and 1.0.")
-    match_feedback: str = Field(..., description="Natural language justification for the confidence score.")
-
-class AIPrepRequest(BaseModel):
-    """Model for the request to trigger AI analysis."""
-    app_id: str
-    user_id: str
+    class Config:
+        orm_mode = True
